@@ -1,0 +1,68 @@
+{
+  "name": "dsh-completion-playground",
+  "version": "0.3.0",
+  "description": "A fullscreen raw-prompt playground for DeepSeek Harness: each Run is a real turn driven by DeepSeek's /beta/completions endpoint, with max_tokens, stop sequences, native Trajectory and a Logprob probe page.",
+  "license": "MIT",
+  "type": "module",
+  "icon": "./icon.svg",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "completion",
+    "fim",
+    "logprob",
+    "playground",
+    "prompt"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Zhichii/dsh-completion-playground.git"
+  },
+  "homepage": "https://github.com/Zhichii/dsh-completion-playground#readme",
+  "bugs": {
+    "url": "https://github.com/Zhichii/dsh-completion-playground/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "dsh": ">=0.1.7-rc.2 <0.3.0"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "test/*.mjs",
+    "README.md",
+    "README.zh.md",
+    "gemini-prefix.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/plugin.test.mjs"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session"
+      ]
+    }
+  }
+}

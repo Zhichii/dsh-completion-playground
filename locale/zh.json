@@ -1,0 +1,4 @@
+{
+  "title": "Playground Mode",
+  "description": "一个模式下的全屏裸 prompt 编辑器，外加一个 Logprob 探测页签：每次“运行”都是一次真实会话轮次，由 DeepSeek /beta/completions 端点承接，Chat / Trajectory / token 统计全部原生可用。"
+}

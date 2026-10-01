@@ -1,0 +1,4 @@
+{
+  "title": "Playground Mode",
+  "description": "A fullscreen raw-prompt editor plus a Logprob probe for one mode: every Run is a real turn driven by DeepSeek's /beta/completions endpoint, so Chat, Trajectory and token accounting work as usual."
+}

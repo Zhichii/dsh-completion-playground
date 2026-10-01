@@ -1,0 +1,33 @@
+# Playground Mode (package dsh-completion-playground)
+#
+# Two rows:
+#   1. the Host half: a `completion-beta` LLM provider route that speaks
+#      https://api.deepseek.com/beta/completions (raw prompt completion), the
+#      per-session max_tokens channel the browser half writes, and the
+#      ephemeral logprob probe behind the Logprob page;
+#   2. the Agent preset that shows up as the "Playground Mode" mode on
+#      the new-session screen. Its composition is deliberately empty: the
+#      request this mode sends is the last human message, verbatim, so nothing
+#      this deployment's other modes add (persona, tools, prompt sections) may
+#      pollute the raw prompt.
+- insert:
+    - id: completion-plan-b-host
+      name: 'dsh-completion-playground'
+
+    - id: preset-completion-plan-b
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: completion-plan-b
+        name: Playground Mode
+        description: Fullscreen raw-prompt editor plus a Logprob probe; every Run is a real turn (/beta/completions).
+        order: 30
+        plugins: []
+
+    - id: preset-completion-gemini
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: completion-gemini
+        name: Gemini 模式
+        description: 用 Completion API 包装的 Gemini 风格续写：三轮 few-shot、屏蔽系统提示词、不支持工具调用。
+        order: 31
+        plugins: []
