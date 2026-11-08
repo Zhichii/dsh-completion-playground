@@ -34,6 +34,8 @@ import { readFileSync } from 'node:fs';
 
 /** Provider route this plugin owns. */
 const PROVIDER = 'completion-beta';
+/** Preset id of the Playground mode (the session records it, so it stays stable). */
+const PRESET_ID = 'completion-plan-b';
 /** Models the beta completion endpoint documents. */
 const MODELS = [
   { id: 'deepseek-flash', name: 'DeepSeek V4.1 Flash (/beta/completions)' },
@@ -43,7 +45,7 @@ const MODELS = [
 const DEFAULT_MODEL = 'deepseek-flash';
 /** The completion endpoint accepts at most 16 stop sequences. */
 const MAX_STOP_SEQUENCES = 16;
-/** The beta completion endpoint's documented output cap. */
+/** Output cap the Playground and Logprob pages offer. Their UI documents this as the FIM ceiling. */
 const MAX_OUTPUT_TOKENS = 4096;
 /** Applied when neither the UI nor the request supplies a value. */
 const DEFAULT_MAX_TOKENS = 1024;
@@ -69,7 +71,15 @@ const GEMINI_PRESET = 'completion-gemini';
 /** Model the Gemini mode pins a session to. */
 const GEMINI_MODEL = 'deepseek-flash';
 /** Output cap the Gemini mode asks for by default. */
-const GEMINI_MAX_TOKENS = 2048;
+const GEMINI_MAX_TOKENS = 16384;
+/**
+ * Upper bound for `geminiMaxTokens`.
+ *
+ * The completion endpoint documents no maximum (`max_tokens >= 0`) and the live
+ * API accepts 8192 and 65536, so this bound only stops a runaway turn — it is
+ * not an upstream cap. The Playground/Logprob UI keeps its own 4K hint.
+ */
+const GEMINI_MAX_TOKENS_CEILING = 65536;
 /** Default stops: the transcript must not continue as the user. */
 const GEMINI_STOPS = ['\nUser\n'];
 /**
@@ -416,7 +426,7 @@ export function apply(ctx, config) {
     Array.isArray(settings.geminiStops) && settings.geminiStops.length > 0
       ? settings.geminiStops.filter((value) => typeof value === 'string').slice(0, MAX_STOP_SEQUENCES)
       : GEMINI_STOPS;
-  const geminiMaxTokens = clampInteger(settings.geminiMaxTokens, 1, MAX_OUTPUT_TOKENS, GEMINI_MAX_TOKENS);
+  const geminiMaxTokens = clampInteger(settings.geminiMaxTokens, 1, GEMINI_MAX_TOKENS_CEILING, GEMINI_MAX_TOKENS);
 
   /** Resolve the DeepSeek key through the credential seam, then the environment. */
   async function resolveApiKey() {
@@ -437,9 +447,9 @@ export function apply(ctx, config) {
    * Stream one raw completion as harness chunks. Both modes funnel through here
    * and differ only in how the prompt text is assembled and which defaults apply.
    */
-  async function* streamCompletion({ label, prompt, echo, model, maxTokens, fallbackModel, fallbackMaxTokens, stops, defaultStops, logprobs, signal }) {
+  async function* streamCompletion({ label, prompt, echo, model, maxTokens, maxTokensCeiling = MAX_OUTPUT_TOKENS, fallbackModel, fallbackMaxTokens, stops, defaultStops, logprobs, signal }) {
     const chosenModel = typeof model === 'string' && model.length > 0 ? model : fallbackModel;
-    const chosenMaxTokens = clampInteger(maxTokens, 1, MAX_OUTPUT_TOKENS, fallbackMaxTokens);
+    const chosenMaxTokens = clampInteger(maxTokens, 1, maxTokensCeiling, fallbackMaxTokens);
     const chosenStops = (Array.isArray(stops) && stops.length > 0 ? stops : Array.isArray(defaultStops) ? defaultStops : [])
       .filter((value) => typeof value === 'string' && value.length > 0)
       .slice(0, MAX_STOP_SEQUENCES);
@@ -616,6 +626,7 @@ export function apply(ctx, config) {
         echo: geminiEcho,
         model: options.model,
         maxTokens: options.maxTokens,
+        maxTokensCeiling: GEMINI_MAX_TOKENS_CEILING,
         fallbackModel: GEMINI_MODEL,
         fallbackMaxTokens: geminiMaxTokens,
         stops: options.stop,
@@ -655,7 +666,15 @@ export function apply(ctx, config) {
           handler: (request, response) => {
             response.statusCode = 200;
             response.setHeader('content-type', 'application/json');
-            response.end(JSON.stringify({ plugin: 'completion-plan-b', rev: 17, provider: PROVIDER }));
+            response.end(
+              JSON.stringify({
+                plugin: 'completion-plan-b',
+                rev: 21,
+                provider: PROVIDER,
+                claims: maxTokensBySession.size,
+                attached: agentDisposers.size,
+              }),
+            );
           },
         }),
       'completion-plan-b: revision probe',
@@ -703,6 +722,18 @@ export function apply(ctx, config) {
             // the adapter reads it back through the request's own sessionId.
             const logprobs = clampInteger(payload && payload.logprobs, 0, MAX_LOGPROBS, 0);
             maxTokensBySession.set(sessionId, { maxTokens, stops, logprobs });
+            // Select the route now, before the next step captures its model
+            // selection. On a blank Session the Agent may not exist yet; the
+            // agent/created listener then picks the stored claim up.
+            const agents = ctx.get('agents');
+            const agent = agents !== undefined && typeof agents.get === 'function' ? agents.get(sessionId) : undefined;
+            if (agent !== undefined) {
+              try {
+                if (presetOf(agent) === PRESET_ID) selectRoute(agent, PROVIDER, DEFAULT_MODEL);
+              } catch (error) {
+                ctx.logger?.warn?.(`completion-plan-b: could not select the completion route for "${sessionId}": ${String(error)}`);
+              }
+            }
             response.statusCode = 200;
             response.setHeader('content-type', 'application/json');
             response.end(JSON.stringify({ ok: true, sessionId, maxTokens, stops, logprobs }));
@@ -786,55 +817,139 @@ export function apply(ctx, config) {
     );
   }
 
-  ctx.effect(() => {
-    const disposeListener = ctx.on('agent/created', ({ agent }) => {
-      const dispose = agent.ctx.effect(
-        () =>
-          agent.ctx.on(
-            'agent/request',
-            async (_payload, next) => {
-              const resolved = await next();
-              // Gemini mode is static per deployment, so the Host pins it from
-              // the session's own preset — no browser claim is involved.
-              const registry = ctx.get('agentPresets');
-              const preset =
-                registry !== undefined && typeof registry.composedPreset === 'function' ? registry.composedPreset(agent.ctx) : undefined;
-              if (preset === GEMINI_PRESET) {
-                const pinned = {
-                  ...resolved,
-                  provider: GEMINI_PROVIDER,
-                  model: GEMINI_MODEL,
-                  maxTokens: geminiMaxTokens,
-                };
-                delete pinned.reasoningEffort;
-                if (geminiStops.length > 0) pinned.stop = [...geminiStops];
-                else delete pinned.stop;
-                return pinned;
-              }
-              const claim = maxTokensBySession.get(String(agent.id));
-              if (claim === undefined) return resolved;
-              // Claimed by the browser half: pin the route here instead of
-              // calling session.selectModel, which would persist this provider
-              // as the whole deployment's default model.
-              // The beta completion endpoint is non-thinking, and this adapter
-              // declares no reasoning support, so the deployment default's
-              // reasoning effort must not leak into this request.
-              const pinned = { ...resolved, provider: PROVIDER, model: DEFAULT_MODEL, maxTokens: claim.maxTokens };
-              delete pinned.reasoningEffort;
-              if (claim.stops.length > 0) pinned.stop = [...claim.stops];
+  /**
+   * The preset currently composed for one live agent, when the registry can tell.
+   * @param agent - the live Agent.
+   * @returns the preset id, or undefined before composition finished.
+   */
+  function presetOf(agent) {
+    const registry = ctx.get('agentPresets');
+    return registry !== undefined && typeof registry.composedPreset === 'function' ? registry.composedPreset(agent.ctx) : undefined;
+  }
+
+  /**
+   * Route one Session to one of this plugin's providers at the Session level.
+   *
+   * The route has to be selected *before* a step: DSH 0.2's `agent/request`
+   * waterfall only accepts control changes, and throws when a listener moves
+   * provider/model after step preparation fixed the selection. `agent.model.select`
+   * records the choice for this Session only — unlike the `session.selectModel`
+   * remote, it does not save a new deployment default.
+   * @param agent - the live Agent.
+   * @param provider - this plugin's provider route.
+   * @param fallbackModel - model to pick when the Session is on another route.
+   */
+  function selectRoute(agent, provider, fallbackModel) {
+    if (agent === undefined || agent.model === undefined || typeof agent.model.select !== 'function') return;
+    const current = typeof agent.model.current === 'function' ? agent.model.current() : undefined;
+    const keep = current !== undefined && current.provider === provider;
+    const model = keep ? current.model : fallbackModel;
+    if (keep && current.model === model) return;
+    agent.model.select({ provider, model });
+  }
+
+  /**
+   * Attach the request listener to one Agent, and route it when its preset is
+   * already known. Existing Agents are attached too: a Host module reload
+   * disposes this plugin's effect, and `agent/created` does not fire again for
+   * them — without this pass their claim and Gemini pin would silently vanish.
+   * @param agent - the live Agent.
+   */
+  function attachAgent(agent) {
+    const id = String(agent.id);
+    const existing = agentDisposers.get(id);
+    if (existing !== undefined && existing.agent === agent) return;
+    // This runs inside a serial `agent/created` listener: a throw here would
+    // fail Session creation itself, so route selection may never escape.
+    try {
+      const preset = presetOf(agent);
+      if (preset === GEMINI_PRESET) {
+        selectRoute(agent, GEMINI_PROVIDER, GEMINI_MODEL);
+      } else if (preset === PRESET_ID && maxTokensBySession.has(id)) {
+        selectRoute(agent, PROVIDER, DEFAULT_MODEL);
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`completion-plan-b: route selection for "${id}" failed: ${String(error)}`);
+    }
+    const dispose = agent.ctx.effect(
+      () =>
+        agent.ctx.on(
+          'agent/request',
+          async (_payload, next) => {
+            const resolved = await next();
+            const preset = presetOf(agent);
+            if (preset === GEMINI_PRESET) {
+              // The route was selected before the step; this waterfall may only
+              // touch controls. Leaving provider/model alone is what keeps DSH
+              // 0.2's "selection is fixed after preparation" invariant.
+              if (resolved.provider !== GEMINI_PROVIDER) return resolved;
+              const pinned = { ...resolved, maxTokens: geminiMaxTokens };
+              if (geminiStops.length > 0) pinned.stop = [...geminiStops];
               else delete pinned.stop;
               return pinned;
-            },
-            // Win over the session's model-selection listener.
-            { prepend: true },
-          ),
-        'completion-plan-b: session route and max_tokens',
-      );
-      agentDisposers.set(String(agent.id), dispose);
+            }
+            const claim = maxTokensBySession.get(id);
+            if (claim === undefined || resolved.provider !== PROVIDER) return resolved;
+            // Claimed by the browser half: only max_tokens/stops travel here.
+            // The route itself was selected by the claim route or at creation.
+            const pinned = { ...resolved, maxTokens: claim.maxTokens };
+            if (claim.stops.length > 0) pinned.stop = [...claim.stops];
+            else delete pinned.stop;
+            return pinned;
+          },
+          // Win over the session's model-selection listener.
+          { prepend: true },
+        ),
+      'completion-plan-b: session route and max_tokens',
+    );
+    agentDisposers.set(id, { agent, dispose });
+  }
+
+  ctx.effect(() => {
+    const disposeListener = ctx.on('agent/created', ({ agent }) => {
+      try {
+        attachAgent(agent);
+      } catch (error) {
+        // `agent/created` is serial: never let this plugin break Session creation.
+        ctx.logger?.warn?.(`completion-plan-b: could not attach to agent ${String(agent.id)}: ${String(error)}`);
+      }
     });
+    const disposeDisposed = ctx.on('agent/disposed', ({ agent }) => {
+      const record = agentDisposers.get(String(agent.id));
+      if (record === undefined || record.agent !== agent) return;
+      record.dispose();
+      agentDisposers.delete(String(agent.id));
+    });
+    // A blank Session is created before the mode is picked: the preset lands
+    // after `agent/created`, so the route must follow the preset selection.
+    // (`agent-preset/selected` is emitted with `(sessionId, preset)`.)
+    const disposePreset = ctx.on('agent-preset/selected', (sessionId, preset) => {
+      try {
+        const live = ctx.get('agents');
+        const agent = live !== undefined && typeof live.get === 'function' ? live.get(String(sessionId)) : undefined;
+        if (agent === undefined) return;
+        if (preset === GEMINI_PRESET) selectRoute(agent, GEMINI_PROVIDER, GEMINI_MODEL);
+        else if (preset === PRESET_ID && maxTokensBySession.has(String(sessionId))) selectRoute(agent, PROVIDER, DEFAULT_MODEL);
+      } catch (error) {
+        ctx.logger?.warn?.(`completion-plan-b: could not route preset "${String(preset)}" for "${String(sessionId)}": ${String(error)}`);
+      }
+    });
+    // A module reload re-runs apply() with live Agents already in the registry.
+    const agents = ctx.get('agents');
+    if (agents !== undefined && typeof agents.list === 'function') {
+      for (const agent of agents.list()) {
+        try {
+          attachAgent(agent);
+        } catch (error) {
+          ctx.logger?.warn?.(`completion-plan-b: could not re-attach to agent ${String(agent.id)}: ${String(error)}`);
+        }
+      }
+    }
     return () => {
       disposeListener();
-      for (const dispose of agentDisposers.values()) dispose();
+      disposeDisposed();
+      disposePreset();
+      for (const record of agentDisposers.values()) record.dispose();
       agentDisposers.clear();
     };
   }, 'completion-plan-b: agent request config');

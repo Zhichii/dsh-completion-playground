@@ -21,7 +21,7 @@ list, token accounting and cancellation.
   switch or a reload.
 - **Run** — the whole document is sent as one user message, the completion streams back and is
   appended to the document. `Stop` cancels the turn (and the upstream request).
-- **max_tokens** (1–4096; the endpoint documents a 4K cap) and a **stop list** with escape
+- **max_tokens** (1–4096; the Playground page keeps its own FIM-era 4K hint) and a **stop list** with escape
   sequences, sent as the request's `max_tokens` / `stop`.
 - **Trajectory** — each Run is a real turn: one user record (the document at that moment) plus
   one assistant record (what the model wrote).
@@ -115,9 +115,14 @@ Gemini
       geminiPostfix: "Gemini\n<think>\n**Analyzing"   # or "Gemini\n" to let the model write <think>
       geminiStops: ['\nUser\n']    # default: keep the model from speaking as the user
       geminiEcho: true               # echo the primed opener into the answer (default)
-      geminiMaxTokens: 2048          # default output cap
+      geminiMaxTokens: 16384         # default output cap (ceiling 65536)
   ```
 
+- **Output cap**: the Gemini mode defaults to `16384` output tokens (it was `2048` through 0.3.0).
+  The completion endpoint documents no maximum (`max_tokens >= 0`) and the live API accepts at
+  least `65536`, so the old 4K ceiling was this plugin's own — not the endpoint's. Raise
+  `geminiMaxTokens` (up to `65536`) when a turn still ends with `max-tokens`; the cap only bounds
+  the reply, it does not force it to be that long.
 - The shipped prefix is a stable ~4K-token prefix, so the provider's prompt cache should absorb most
   of its cost from the second request on.
 - **Echo**: the primed opener is re-emitted by the adapter as the answer's first text delta, so the
@@ -125,12 +130,13 @@ Gemini
   the prompt. The echo is derived from the postfix (the `Gemini\n` role tag is stripped), so it follows
   whatever opener you configure; `geminiEcho: false` turns it off and leaves the prefill out of the
   stored message.
-- **Routing** is decided on the Host from the session's own preset: a `completion-gemini` provider
-  route is pinned per request, so the mode needs no browser half and uses the shipped Chat UI
-  (no extra tab, no custom editor).
-- The composer's model selector may still show the deployment default: the pin is applied per
-  request rather than written into the session's model selection, because that write would persist
-  the route as the whole deployment's default model.
+- **Routing** is decided on the Host from the session's own preset: when the `completion-gemini`
+  preset attaches, the Host selects the `completion-gemini` provider route at the Session level
+  (`agent.model.select`, a per-session `model/selection` record), then pins only
+  `max_tokens`/`stop` per request. DSH 0.2 fixes provider/model after step preparation and rejects
+  the change inside `agent/request`, so the route must be selected before the step.
+- The composer's model selector follows that per-session selection; the deployment default is not
+  rewritten (that would be `session.selectModel`, which is deliberately not used).
 
 Preset id `completion-gemini` (recorded per session, therefore stable); display name `Gemini 模式`.
 
@@ -145,9 +151,10 @@ Run ──▶ ctx.remote.session.prompt(document)
 ```
 
 - **Host half** (`index.js`): `ctx.llm.registerAdapter(['completion-beta'], adapter)`; a
-  `/completion-plan-b/max-tokens` route receives each session's `max_tokens` + `stop` + `logprobs`;
-  an `agent/request` waterfall listener (prepended) pins the route and the request controls for
-  claimed sessions, so the deployment's default model is never rewritten.
+  `/completion-plan-b/max-tokens` route receives each session's `max_tokens` + `stop` + `logprobs`
+  and selects the route for that session; an `agent/request` waterfall listener (prepended) pins
+  only the request controls for claimed sessions, and re-attaches to Agents that already existed
+  when the module is hot-reloaded. The deployment's default model is never rewritten.
 - **Browser half** (`client.js`): a watcher in `conversation.input.dock` notices the session's
   `agentPreset` projection, claims it, and — once the session has history — registers this
   mode's two `conversation.view` entries plus a `conversation.composer` chain takeover that

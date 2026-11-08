@@ -18,7 +18,7 @@ English: [README.md](./README.md)
   候选分布画成概率条。它有自己的 `max_tokens` 和候选个数（1–20）。这一轮是真实 turn，所以会进
   Trajectory；分布随 assistant 消息保存，因此切走页签或刷新后概率条还在。
 - **运行**：整篇文档作为一条 user 消息发出，补全流式追加回文档；**停止**会取消这一轮并断开上游。
-- **max_tokens**（1–4096，端点文档上限 4K）和 **stop 列表**（支持转义），随请求发送。
+- **max_tokens**（1–4096，这是 Playground 页面自己的 FIM 时代提示）和 **stop 列表**（支持转义），随请求发送。
 - **Trajectory**：每次运行 = 一条 user 记录（该轮开始时的整篇文档）+ 一条 assistant 记录（模型的续写）。
 
 ## 安装
@@ -99,18 +99,24 @@ Gemini
       geminiPostfix: "Gemini\n<think>\n**Analyzing"   # 或者 "Gemini\n" 让模型自己写 <think>
       geminiStops: ['\nUser\n']    # 默认：不让模型替用户说话
       geminiEcho: true               # 把 prefill 的开头回显进回答（默认开）
-      geminiMaxTokens: 2048          # 默认输出上限
+      geminiMaxTokens: 16384         # 默认输出上限（可配到 65536）
   ```
 
+- **输出上限**：Gemini 模式默认 `16384` 个输出 token（0.3.0 及以前是 `2048`）。补全端点文档对
+  `max_tokens` 只要求 `>= 0`，实测 `65536` 也能接受，所以旧的那个 4K 上限是插件自己加的、不是端点的。
+  如果某一轮仍然以 `max-tokens` 结束，把 `geminiMaxTokens` 调大（最高 `65536`）即可；这个值只是
+  **上限**，不会强迫模型写满。
 - shipped 前缀是**稳定前缀**（约 4K token），从第二次请求起应该基本都命中上游的 prompt cache。
 - **回显**：adapter 会把 prefill 的开头**当作自己的第一个 text delta 发出去**，所以即使 `<think>` 是写进
   prompt 的，存下来的 assistant 消息也**以 `<think>\n**Analyzing…` 开头**。回显内容由 postfix 推导
   （去掉 `Gemini\n` 角色标签），所以你换 postfix 它自动跟着变；`geminiEcho: false` 可关掉，让 prefill
   不进入消息内容。
-- **路由在 Host 侧按会话 preset 决定**：被钉到 `completion-gemini` 这条 provider 路由，因此这个模式
-  不需要浏览器半、直接用自带的 Chat 界面（没有额外页签、没有自定义编辑器）。
-- 输入框里的模型选择器可能仍显示部署默认模型：钉的是"每次请求"，而不是把选择写进会话的
-  `modelSelection`（那样会把这条路由存成整个部署的默认模型）。
+- **路由在 Host 侧按会话 preset 决定**：`completion-gemini` preset 挂上时，Host 在**会话层**选好
+  `completion-gemini` 这条 provider 路由（`agent.model.select`，写一条 per-session 的
+  `model/selection`），之后每次请求只钉 `max_tokens`/`stop`。DSH 0.2 在 step 准备后固定
+  provider/model，`agent/request` 里再改会直接抛错，所以路由必须在 step 之前选好。
+- 输入框里的模型选择器会跟着这条会话级选择走；部署默认模型不会被改写（那是
+  `session.selectModel` 的行为，这里刻意不用）。
 
 preset id 固定为 `completion-gemini`（写进会话记录，所以不改），展示名 `Gemini 模式`。
 
@@ -125,9 +131,10 @@ preset id 固定为 `completion-gemini`（写进会话记录，所以不改）�
 ```
 
 - **Host 半**（`index.js`）：`ctx.llm.registerAdapter(['completion-beta'], adapter)`；一条
-  `/completion-plan-b/max-tokens` 路由接收每个会话的 `max_tokens` + `stop` + `logprobs`；一个
-  **prepended** 的 `agent/request` 监听把被 claim 会话的路由与请求参数钉住——**不碰部署的默认模型**
-  （`session.selectModel` 会把选择存成全局默认，这里刻意不用）。
+  `/completion-plan-b/max-tokens` 路由接收每个会话的 `max_tokens` + `stop` + `logprobs`，并顺手为
+  该会话选好路由；一个 **prepended** 的 `agent/request` 监听只钉请求参数，并在模块热重载后**重新
+  挂到已存在的 Agent** 上。部署的默认模型始终不被改写（`session.selectModel` 会存成全局默认，
+  这里刻意不用）。
 - **浏览器半**（`client.js`）：`conversation.input.dock` 里的观察者读会话的 `agentPreset`
   projection、claim 会话；会话有历史后再注册本模式的 `conversation.view` 页签 + 一个
   `conversation.composer` chain 接管把原生 composer 腾空。

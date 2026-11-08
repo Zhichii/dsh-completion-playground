@@ -544,6 +544,193 @@ test('Gemini adapter echoes the primed opener into the stored answer', async () 
   }
 });
 
+test('Gemini mode default and configured output caps clear the old 4K ceiling', async () => {
+  const host = await import(join(pkgDir, 'index.js'));
+  const previousFetch = globalThis.fetch;
+  const previousKey = process.env.DEEPSEEK_API_KEY;
+  process.env.DEEPSEEK_API_KEY = 'test-key';
+  const bodies = [];
+  globalThis.fetch = async (url, options) => {
+    bodies.push(JSON.parse(options.body));
+    let read = false;
+    const sse = `data: ${JSON.stringify({ choices: [{ text: 'ok', finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`;
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        getReader: () => ({
+          read: async () => {
+            if (read) return { done: true };
+            read = true;
+            return { done: false, value: new TextEncoder().encode(sse) };
+          },
+          cancel: async () => {},
+        }),
+      },
+    };
+  };
+  const ask = async (config) => {
+    const adapters = new Map();
+    const ctx = {
+      logger: { info: () => {}, warn: () => {} },
+      llm: {
+        registerAdapter: (providers, adapter) => {
+          for (const provider of providers) adapters.set(provider, adapter);
+          return () => {};
+        },
+      },
+      get: () => undefined,
+      effect: (callback) => callback(),
+      on: () => () => {},
+    };
+    host.apply(ctx, config);
+    for await (const chunk of adapters.get('completion-gemini').stream({
+      messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'hi' }] }],
+      model: 'deepseek-flash',
+    })) {
+      void chunk;
+    }
+    return bodies.at(-1).max_tokens;
+  };
+
+  try {
+    assert.equal(await ask({}), 16384, 'the default is no longer 2048');
+    assert.equal(await ask({ geminiMaxTokens: 32768 }), 32768, 'a configured value above 4096 is honoured, not clamped');
+    assert.equal(await ask({ geminiMaxTokens: 999999 }), 65536, 'the runaway ceiling bounds the value');
+    assert.equal(await ask({ geminiMaxTokens: 1 }), 1, 'small values still pass through');
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = previousKey;
+  }
+});
+
+test('a claim only changes controls and never moves provider/model in agent/request', async () => {
+  const routes = new Map();
+  const agents = new Map();
+  const selections = [];
+  const requests = [];
+  const agent = {
+    id: 'session-claim',
+    model: {
+      current: () => ({ provider: 'completion-beta', model: 'deepseek-v4-pro' }),
+      select: (selection) => selections.push(selection),
+    },
+    ctx: {
+      __preset: 'completion-plan-b',
+      effect: (callback) => callback(),
+      on: (event, listener) => {
+        if (event === 'agent/request') requests.push(listener);
+        return () => {};
+      },
+    },
+  };
+  agents.set(agent.id, agent);
+  const ctx = {
+    logger: { info: () => {}, warn: () => {} },
+    llm: { registerAdapter: () => () => {} },
+    get: (key) => ({
+      webServer: { register: (route) => { routes.set(route.path, route); return () => {}; } },
+      agents: { get: (id) => agents.get(id), list: () => [...agents.values()] },
+      agentPresets: { composedPreset: (agentCtx) => agentCtx.__preset },
+      connection: undefined,
+      credentials: undefined,
+    })[key],
+    effect: (callback) => callback(),
+    on: () => () => {},
+  };
+  const host = await import(join(pkgDir, 'index.js'));
+  host.apply(ctx, {});
+
+  assert.equal(requests.length, 1, 'the live agent was attached even without awaiting agent/created');
+  assert.deepEqual(selections, [], 'a session already on the completion route is left alone');
+
+  const claim = await invokeRoute(routes.get('/completion-plan-b/max-tokens'), {
+    sessionId: agent.id,
+    maxTokens: 321,
+    stops: ['STOP'],
+    logprobs: 0,
+  });
+  assert.equal(claim.json.ok, true);
+
+  const pinned = await requests[0]({}, async () => ({
+    provider: 'completion-beta',
+    model: 'deepseek-v4-pro',
+    maxTokens: 1024,
+    stop: ['old'],
+  }));
+  assert.equal(pinned.maxTokens, 321, 'the claim travels as max_tokens');
+  assert.equal(pinned.provider, 'completion-beta', 'provider stays what step preparation selected');
+  assert.equal(pinned.model, 'deepseek-v4-pro', 'model stays what step preparation selected');
+  assert.deepEqual(pinned.stop, ['STOP']);
+
+  const untouched = await requests[0]({}, async () => ({
+    provider: 'deepseek-official',
+    model: 'deepseek-flash',
+    maxTokens: 1024,
+  }));
+  assert.equal(untouched.maxTokens, 1024, 'a foreign route is never given this plugin\'s cap');
+});
+
+test('a claim moves a session on another route before the step, and a Gemini session is routed at attach', async () => {
+  const selections = [];
+  const makeAgent = (id, preset, current) => ({
+    id,
+    model: {
+      current: () => current,
+      select: (selection) => selections.push({ id, ...selection }),
+    },
+    ctx: {
+      __preset: preset,
+      effect: (callback) => callback(),
+      on: () => () => {},
+    },
+  });
+  const playground = makeAgent('session-route', 'completion-plan-b', { provider: 'deepseek-official', model: 'deepseek-flash' });
+  const gemini = makeAgent('session-gemini', 'completion-gemini', undefined);
+  const agents = new Map([[playground.id, playground], [gemini.id, gemini]]);
+  const routes = new Map();
+  const rootListeners = new Map();
+  const ctx = {
+    logger: { info: () => {}, warn: () => {} },
+    llm: { registerAdapter: () => () => {} },
+    get: (key) => ({
+      webServer: { register: (route) => { routes.set(route.path, route); return () => {}; } },
+      agents: { get: (id) => agents.get(id), list: () => [...agents.values()] },
+      agentPresets: { composedPreset: (agentCtx) => agentCtx.__preset },
+      connection: undefined,
+      credentials: undefined,
+    })[key],
+    effect: (callback) => callback(),
+    on: (event, listener) => { rootListeners.set(event, listener); return () => {}; },
+  };
+  const host = await import(join(pkgDir, 'index.js'));
+  host.apply(ctx, {});
+
+  assert.deepEqual(
+    selections.find((selection) => selection.id === gemini.id),
+    { id: gemini.id, provider: 'completion-gemini', model: 'deepseek-flash' },
+    'the Gemini session is moved onto its route outside the step waterfall',
+  );
+
+  await invokeRoute(routes.get('/completion-plan-b/max-tokens'), { sessionId: playground.id, maxTokens: 256 });
+  assert.ok(
+    selections.some((selection) => selection.id === playground.id && selection.provider === 'completion-beta' && selection.model === 'deepseek-flash'),
+    'the claim selects the completion route before the next step',
+  );
+
+  // A blank Session exists before the mode chip is picked, so the preset
+  // selection lands after creation and must still move the route.
+  const blank = makeAgent('session-blank', undefined, undefined);
+  agents.set(blank.id, blank);
+  rootListeners.get('agent-preset/selected')(blank.id, 'completion-gemini');
+  assert.deepEqual(
+    selections.find((selection) => selection.id === blank.id),
+    { id: blank.id, provider: 'completion-gemini', model: 'deepseek-flash' },
+    'a preset picked after agent creation routes the session before its first step',
+  );
+});
+
 test('postfixEcho strips only the assistant role tag', async () => {
   const { postfixEcho } = await import(join(pkgDir, 'index.js'));
   assert.equal(postfixEcho('Gemini\n<think>\n**Analyzing'), '<think>\n**Analyzing');
