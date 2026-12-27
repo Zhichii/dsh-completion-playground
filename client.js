@@ -49,7 +49,7 @@ window.__ModuleLoader__.load({
     const DOC_KEY = 'dsh.completion-plan-b.docs.v1';
     const MIN_TOKENS = 1;
     const MAX_TOKENS = 4096;
-    const DEFAULT_TOKENS = 1024;
+    const DEFAULT_TOKENS = 67;
     /** The Logprob page: a sibling tab, after Chat (0), Trajectory (10) and Completion (15). */
     const LOGPROB_VIEW_ID = 'completion-plan-b-logprob';
     const LOGPROB_VIEW_ORDER = 20;
@@ -214,6 +214,16 @@ window.__ModuleLoader__.load({
         if (typeof error.code === 'string') return error.code;
       }
       return 'the Host refused the request';
+    }
+
+    /**
+     * Whether one Session Remote receipt acknowledges the request. DSH 0.4
+     * returns `{accepted:true}` for prompt and cancel; older builds returned
+     * `{ok:true}`, kept as a harmless fallback for existing callers.
+     */
+    function receiptAccepted(result) {
+      if (result === undefined || result === null) return false;
+      return result.accepted === true || result.ok === true;
     }
 
     /**
@@ -612,7 +622,7 @@ window.__ModuleLoader__.load({
               mode: 'queue',
               content: [{ type: 'text', text: prompt }],
             });
-            if (result === undefined || result.ok !== true) throw new Error(failureText(result));
+            if (!receiptAccepted(result)) throw new Error(failureText(result));
           } catch (sendError) {
             finalizedRef.current = true;
             setError(String((sendError && sendError.message) || sendError));
@@ -623,7 +633,7 @@ window.__ModuleLoader__.load({
           if (sessionId === undefined) return;
           try {
             const result = await ctx.remote.session.cancel({ sessionId });
-            if (result !== undefined && result.ok !== true) {
+            if (result !== undefined && result !== null && !receiptAccepted(result)) {
               console.warn('[completion-plan-b] cancel refused', failureText(result));
             }
           } catch (cancelError) {
@@ -942,7 +952,7 @@ window.__ModuleLoader__.load({
               mode: 'queue',
               content: [{ type: 'text', text }],
             });
-            if (result === undefined || result.ok !== true) throw new Error(failureText(result));
+            if (!receiptAccepted(result)) throw new Error(failureText(result));
           } catch (sendError) {
             setError(String((sendError && sendError.message) || sendError));
           }
@@ -952,7 +962,7 @@ window.__ModuleLoader__.load({
           if (sessionId === undefined) return;
           try {
             const result = await ctx.remote.session.cancel({ sessionId });
-            if (result !== undefined && result.ok !== true) {
+            if (result !== undefined && result !== null && !receiptAccepted(result)) {
               console.warn('[completion-plan-b] cancel refused', failureText(result));
             }
           } catch (cancelError) {
@@ -1265,7 +1275,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots', 'sessions', 'locale', 'remote', 'remote.session'],
+      inject: ['slots', 'sessions', 'locale', 'remote', 'remote:session'],
       apply(ctx) {
         registerLocale(ctx);
         const t = ctx.locale.bind(NS);

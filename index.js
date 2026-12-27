@@ -48,7 +48,7 @@ const MAX_STOP_SEQUENCES = 16;
 /** Output cap the Playground and Logprob pages offer. Their UI documents this as the FIM ceiling. */
 const MAX_OUTPUT_TOKENS = 4096;
 /** Applied when neither the UI nor the request supplies a value. */
-const DEFAULT_MAX_TOKENS = 1024;
+const DEFAULT_MAX_TOKENS = 67;
 /** Model context capacity advertised to the catalog. */
 const CONTEXT_WINDOW = 1000000;
 /** Same product attribution every shipped adapter sends; overridable for white-labelling. */
@@ -642,20 +642,6 @@ export function apply(ctx, config) {
 
   const webServer = ctx.get('webServer');
 
-  /**
-   * Resolve the connection trust gate per request, never once at apply time: a
-   * cold boot can reach this row before the connection service exists, and a
-   * captured `undefined` would silently disable the gate for the whole process
-   * (the routes would answer unauthenticated callers).
-   * @param request - the inbound request.
-   * @returns the rejection status, or undefined when the request is trusted.
-   */
-  function rejectionOf(request) {
-    const connection = ctx.get('connection');
-    if (connection === undefined || typeof connection.requestRejection !== 'function') return undefined;
-    return connection.requestRejection(request);
-  }
-
   // Diagnostic: proves which revision of this module the Host is running.
   if (webServer !== undefined && typeof webServer.register === 'function') {
     ctx.effect(
@@ -663,6 +649,7 @@ export function apply(ctx, config) {
         webServer.register({
           kind: 'exact',
           path: '/completion-plan-b/rev',
+          auth: 'required',
           handler: (request, response) => {
             response.statusCode = 200;
             response.setHeader('content-type', 'application/json');
@@ -686,13 +673,8 @@ export function apply(ctx, config) {
         webServer.register({
           kind: 'exact',
           path: MAX_TOKENS_PATH,
+          auth: 'required',
           handler: async (request, response) => {
-            const rejection = rejectionOf(request);
-            if (rejection !== undefined) {
-              response.statusCode = rejection;
-              response.end();
-              return;
-            }
             if (request.method !== 'POST') {
               response.statusCode = 405;
               response.setHeader('allow', 'POST');
@@ -751,18 +733,13 @@ export function apply(ctx, config) {
         webServer.register({
           kind: 'exact',
           path: '/completion-plan-b/leave',
+          auth: 'required',
           handler: async (request, response) => {
             const reject = (status, payload) => {
               response.statusCode = status;
               response.setHeader('content-type', 'application/json');
               response.end(JSON.stringify(payload));
             };
-            const rejection = rejectionOf(request);
-            if (rejection !== undefined) {
-              response.statusCode = rejection;
-              response.end();
-              return;
-            }
             if (request.method !== 'POST') {
               response.statusCode = 405;
               response.setHeader('allow', 'POST');

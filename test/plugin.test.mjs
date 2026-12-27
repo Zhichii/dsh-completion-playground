@@ -92,7 +92,7 @@ test('browser half registers and activates', () => {
     assert.equal(id, 'react');
     return reactStub;
   });
-  assert.deepEqual(plugin.inject, ['slots', 'sessions', 'locale', 'remote', 'remote.session']);
+  assert.deepEqual(plugin.inject, ['slots', 'sessions', 'locale', 'remote', 'remote:session']);
   plugin.apply(ctx);
   assert.ok(injected.includes('conversation.input.dock'), 'the mode watcher must be installed');
 
@@ -250,6 +250,7 @@ test('a logprobs claim makes the adapter ask upstream and store the distribution
       plain.push(part);
     }
     assert.equal('logprobs' in sent.body, false, 'an unclaimed session asks for no candidates');
+    assert.equal(sent.body.max_tokens, 67, 'an absent output cap falls back to the 67-token default');
     assert.equal(plain.at(-1).replayState, undefined, 'an unclaimed session stores nothing');
   } finally {
     globalThis.fetch = previousFetch;
@@ -258,30 +259,49 @@ test('a logprobs claim makes the adapter ask upstream and store the distribution
   }
 });
 
-test('the trust gate is resolved per request, not once at apply time', async () => {
+test('private routes delegate authentication to the WebServer', async () => {
   const routes = new Map();
+  const requestedServices = [];
   const services = { webServer: { register: (route) => { routes.set(route.path, route); return () => {}; } } };
   const ctx = {
     logger: { info: () => {}, warn: () => {} },
     llm: { registerAdapter: () => () => {} },
-    get: (key) => services[key],
+    get: (key) => {
+      requestedServices.push(key);
+      return services[key];
+    },
     effect: (callback) => callback(),
     on: () => () => {},
   };
   const host = await import(join(pkgDir, 'index.js'));
   host.apply(ctx, {});
-  const route = routes.get('/completion-plan-b/max-tokens');
-  assert.ok(route !== undefined);
+  for (const path of [
+    '/completion-plan-b/rev',
+    '/completion-plan-b/max-tokens',
+    '/completion-plan-b/leave',
+  ]) {
+    const route = routes.get(path);
+    assert.ok(route !== undefined, `${path} must be registered`);
+    assert.equal(route.auth, 'required', `${path} must require WebServer authentication`);
+  }
+  assert.ok(
+    !requestedServices.includes('connection'),
+    'the removed connection.requestRejection gate must not be consulted',
+  );
+});
 
-  // A cold boot can reach this row before the connection service exists.
-  const before = await invokeRoute(route, { sessionId: 's1', maxTokens: 4 });
-  assert.equal(before.statusCode, 200);
+test('Session prompt and cancel receipts accept the DSH 0.4 accepted shape', () => {
+  const start = clientSource.indexOf('    function receiptAccepted(result) {');
+  const end = clientSource.indexOf('\n    }', start) + '\n    }'.length;
+  assert.ok(start > 0 && end > start, 'receiptAccepted must be found in the bundle');
+  const receiptAccepted = new Function(`${clientSource.slice(start, end)}\nreturn receiptAccepted;`)();
 
-  // The same handler must pick the gate up once it appears; capturing it once in
-  // apply() would leave these routes answering unauthenticated callers forever.
-  services.connection = { requestRejection: () => 401 };
-  const after = await invokeRoute(route, { sessionId: 's1', maxTokens: 4 });
-  assert.equal(after.statusCode, 401);
+  assert.equal(receiptAccepted({ accepted: true }), true, 'the current prompt/cancel receipt is accepted');
+  assert.equal(receiptAccepted({ ok: true }), true, 'the pre-0.4 receipt stays readable');
+  assert.equal(receiptAccepted({ accepted: false }), false, 'a refused receipt is not accepted');
+  assert.equal(receiptAccepted({ ok: false }), false);
+  assert.equal(receiptAccepted(undefined), false, 'a missing receipt is not accepted');
+  assert.equal(receiptAccepted(null), false);
 });
 
 test('a committed assistant message arrives as an append, not as a settlement entry', () => {

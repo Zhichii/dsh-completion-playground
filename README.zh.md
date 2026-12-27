@@ -18,7 +18,7 @@ English: [README.md](./README.md)
   候选分布画成概率条。它有自己的 `max_tokens` 和候选个数（1–20）。这一轮是真实 turn，所以会进
   Trajectory；分布随 assistant 消息保存，因此切走页签或刷新后概率条还在。
 - **运行**：整篇文档作为一条 user 消息发出，补全流式追加回文档；**停止**会取消这一轮并断开上游。
-- **max_tokens**（1–4096，这是 Playground 页面自己的 FIM 时代提示）和 **stop 列表**（支持转义），随请求发送。
+- **max_tokens**（默认 67，范围 1–4096，这是 Playground 页面自己的 FIM 时代提示）和 **stop 列表**（支持转义），随请求发送。
 - **Trajectory**：每次运行 = 一条 user 记录（该轮开始时的整篇文档）+ 一条 assistant 记录（模型的续写）。
 
 ## 安装
@@ -148,13 +148,12 @@ preset id 固定为 `completion-gemini`（写进会话记录，所以不改）�
 
 ## 兼容性
 
-针对 **DSH 0.1.7-rc.2** 开发与验证，并在 **0.2.0-rc.2** 上复核过（见 `engines.dsh`）。绑定的扩展点
-（公开但可能随版本移动）：
+已在 **DSH 0.4.0-rc.1** 上验证（`engines.dsh: ^0.4.0-rc.1`）。绑定的扩展点（公开但可能随版本移动）：
 
 `conversation.view` / `conversation.composer` / `conversation.input.dock` 三个 slot ·
 `agentPreset` session projection · `agent-preset` 声明 · `agent/request` waterfall 与
 `LlmCallConfig` · `ctx.llm.registerAdapter` · `ctx.webServer.register` · `ctx.credentials` ·
-`session.prompt` / `session.cancel` remote · `session.blank`。
+`session.prompt` / `session.cancel` remote · `session.blank` · Client 的 `remote:session` 服务键。
 
 会话一旦提交了第一轮，模式就锁定（harness 不变量，**失败的一轮也会开 turn**）；要换模式请新建会话。
 
@@ -190,14 +189,14 @@ profile 自己的 patch 层可以按**路径**挂载——`dsh-client-modules` �
 
 - **Host 半改动必须重启**：Loader 不会因为文件内容变化重新 import 已加载的 ESM 模块（改 patch 也
   不会），而且 Node 的 ESM 缓存会让"注释掉再插回来"拿到的还是旧代码。用探针确认运行中的版本：
-  `curl -s http://127.0.0.1:3080/completion-plan-b/rev`（`404` = 还是旧模块/没挂上）。
+  `curl -s http://127.0.0.1:3080/completion-plan-b/rev`（`404` = 还是旧模块/没挂上；未带登录
+  cookie 时返回 `401` 属正常）。
 - **Host 行必须 `inject: ['llm', 'webServer']`**：只写 `llm` 时冷启动可能先于 webserver 激活，
   `ctx.get('webServer')` 是 `undefined`，路由注册整段被跳过——而插件仍显示 `fiberPhase: active`，
   非常难查。
-- **信任校验必须惰性解析**：`ctx.get('connection')` 若在 `apply()` 时一次性捕获，冷启动时它可能还不
-  存在（0.2.0-rc.2 实测踩到过），于是 `/max-tokens`、`/leave` 会在**整个进程生命周期**里跳过
-  `connection.requestRejection`，对未授权调用者敞开。每次请求现查即可——`webServer` 要在 `inject`
-  里等（注册句柄必须拿到），`connection` 不必。
+- **路由鉴权交给 WebServer**：三条 Host 路由都声明 `auth: 'required'`，由 WebServer 拒绝未认证
+  调用者；浏览器同源 `fetch` 会带登录 cookie。DSH 0.2.2-rc.2 已移除
+  `connection.requestRejection`，不要再在请求里现查它。
 - **客户端行必须 `dsh.client.immediately: true`，且 inject 只写基础服务**：去掉 `immediately`
   会失去"等 UI 包先就绪"的顺序保证，注册 `conversation.view` 可能早于该 slot 声明 → `apply()`
   抛错 → web boot 报 `failed`。另外 `remote.agentPresets` 这类服务在启动第一阶段拿不到，会直接

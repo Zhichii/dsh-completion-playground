@@ -21,7 +21,7 @@ list, token accounting and cancellation.
   switch or a reload.
 - **Run** — the whole document is sent as one user message, the completion streams back and is
   appended to the document. `Stop` cancels the turn (and the upstream request).
-- **max_tokens** (1–4096; the Playground page keeps its own FIM-era 4K hint) and a **stop list** with escape
+- **max_tokens** (default 67, range 1–4096; the Playground page keeps its own FIM-era 4K hint) and a **stop list** with escape
   sequences, sent as the request's `max_tokens` / `stop`.
 - **Trajectory** — each Run is a real turn: one user record (the document at that moment) plus
   one assistant record (what the model wrote).
@@ -172,14 +172,14 @@ Run ──▶ ctx.remote.session.prompt(document)
 
 ## Compatibility
 
-Developed and tested against **DSH 0.1.7-rc.2**, and re-verified against **0.2.0-rc.2**
-(`engines.dsh`). It binds to these extension points, which are public but may move between
-harness versions:
+Verified against **DSH 0.4.0-rc.1** (`engines.dsh: ^0.4.0-rc.1`). It binds to these extension
+points, which are public but may move between harness versions:
 
 `conversation.view` / `conversation.composer` / `conversation.input.dock` slots ·
 `agentPreset` session projection · `agentPreset` declarations · `agent/request` waterfall and
 `LlmCallConfig` · `ctx.llm.registerAdapter` · `ctx.webServer.register` · `ctx.credentials` ·
-the `session.prompt` / `session.cancel` remotes · `session.blank`.
+the `session.prompt` / `session.cancel` remotes · `session.blank` · the `remote:session`
+Client service key.
 
 A session's mode is locked once its first turn commits (a harness invariant — even a failed
 turn opens one), so the Completion tab's session keeps that mode; start a new session to pick
@@ -220,9 +220,9 @@ profile's HMR watches patch files, not module code). The browser bundle is stat-
 republished by content hash, so an open page picks a `client.js` edit up by itself. The diagnostic
 `GET /completion-plan-b/rev` reports which revision the running Host loaded.
 
-The connection trust gate is looked up per request rather than captured in `apply()`: a cold boot
-can mount this row before the `connection` service exists, and a captured `undefined` would leave
-the private routes answering unauthenticated callers for the rest of the process.
+The Host routes declare `auth: 'required'`, so the WebServer rejects unauthenticated callers. The
+browser's same-origin `fetch` carries the session cookie. (The older `connection.requestRejection`
+gate was removed from DSH in 0.2.2-rc.2; the route-level policy replaces it.)
 
 ## Publishing to npm (optional)
 
